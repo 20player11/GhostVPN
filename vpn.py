@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack
 import ui
 from utils import log, setup_log, current_ip
 from proxy_pool import ProxyPool
@@ -248,33 +249,40 @@ def run_vpn(cfg: Config):
 
     else:
         from local_proxy import LocalSocksProxy
-        ui.step(3, 4, f"Starting SOCKS5 proxy on 127.0.0.1:{cfg.proxy_port}...")
-        local = LocalSocksProxy(pool, port=cfg.proxy_port, kill_switch=cfg.kill_switch)
-        local.start()
-        threading.Thread(target=local.serve, daemon=True).start()
-        if cfg.sys_proxy:
-            set_system_proxy("127.0.0.1", cfg.proxy_port, enabled=True)
-            ui.step(4, 4, "System proxy configured", ok=True)
-        else:
-            ui.step(4, 4, "SOCKS5 proxy ready", ok=True)
-        pool.start_auto_rotate()
-        pool.start_health_checks()
-        status = ui.StatusDisplay(pool)
-        status.start()
-        print(f"\n  VPN is LIVE! Rotating IP every {cfg.interval}s")
-        print(f"  Configure your apps → SOCKS5 127.0.0.1:{cfg.proxy_port}")
-        print(f"\n  ── Press Ctrl+C to stop ──\n")
-        _orig = signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)
-        def cleanup(*_):
-            cfg.save(); pool.stop(); local.stop(); status.stop()
-            if cfg.sys_proxy:
-                set_system_proxy("127.0.0.1", cfg.proxy_port, enabled=False)
-            signal.signal(signal.SIGINT, _orig[0])
-            signal.signal(signal.SIGTERM, _orig[1])
+
+        def request_stop(*_):
             stop_event.set()
-        signal.signal(signal.SIGINT, cleanup)
-        signal.signal(signal.SIGTERM, cleanup)
-        stop_event.wait()
+
+        with ExitStack() as cleanup:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                previous = signal.signal(sig, request_stop)
+                cleanup.callback(signal.signal, sig, previous)
+            cleanup.callback(cfg.save)
+
+            ui.step(3, 4, f"Starting SOCKS5 proxy on 127.0.0.1:{cfg.proxy_port}...")
+            local = LocalSocksProxy(pool, port=cfg.proxy_port, kill_switch=cfg.kill_switch)
+            cleanup.callback(local.stop)
+            local.start()
+            threading.Thread(target=local.serve, daemon=True).start()
+
+            if cfg.sys_proxy:
+                # Register cleanup before setup so a partial setup is also undone.
+                cleanup.callback(set_system_proxy, "127.0.0.1", cfg.proxy_port, enabled=False)
+                set_system_proxy("127.0.0.1", cfg.proxy_port, enabled=True)
+                ui.step(4, 4, "System proxy configured", ok=True)
+            else:
+                ui.step(4, 4, "SOCKS5 proxy ready", ok=True)
+
+            pool.start_auto_rotate()
+            cleanup.callback(pool.stop)
+            pool.start_health_checks()
+            status = ui.StatusDisplay(pool)
+            cleanup.callback(status.stop)
+            status.start()
+            print(f"\n  VPN is LIVE! Rotating IP every {cfg.interval}s")
+            print(f"  Configure your apps → SOCKS5 127.0.0.1:{cfg.proxy_port}")
+            print(f"\n  ── Press Ctrl+C to stop ──\n")
+            stop_event.wait()
 
 def main():
     ap = argparse.ArgumentParser(description="GhostVPN — rotating-IP VPN via SOCKS5 proxy pool", add_help=False)
